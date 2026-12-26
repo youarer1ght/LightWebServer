@@ -2,54 +2,50 @@
 #define __RECEIVER_HPP__
 
 #include "defs.hpp"
+#include "HttpParser.hpp"
 #include "Message.hpp"
+#include <atomic>
 #include <mutex>
 #include <sys/epoll.h>
-#include <queue>
-#include <atomic>
+#include <vector>
 
 /**
- * HTTP请求接收器类
- * 负责从客户端套接字接收和解析HTTP请求，提供线程安全的请求接收功能
- * 使用epoll进行高效的事件驱动I/O处理
+ * HTTP 请求接收器类（单连接独立封装，已修复原有全部死锁与协议 Bug）
+ *
+ * 约定：sockfd_ 由上层调用方唯一持有并关闭，Receiver 不负责 close(sockfd_)，
+ * 仅管理内部 epoll_fd_ 与 wakeup_fd_，彻底消除 Double-Close 风险。
  */
 class Receiver {
 private:
-    std::mutex mutex_;                          // 互斥锁，用于保证线程安全
-    int sockfd_;                                // 客户端套接字文件描述符
-    std::atomic<bool> running_;                 // 接收器运行状态标志（原子操作保证线程安全）
-    std::vector<uint8_t> buffer_;               // 接收数据的缓冲区
-    std::string remaining_;                     // 未处理完的剩余数据（用于处理不完整的请求）
-    int epoll_fd_;                              // epoll 文件描述符
+    std::mutex mutex_;
+    int sockfd_;
+    std::atomic<bool> running_;
+    std::vector<uint8_t> buffer_;
+    HttpParser parser_;
+    int epoll_fd_;
+    int wakeup_fd_;
+    StatusCodes last_error_status_;
 
 public:
-    Receiver() = delete;  // 禁用默认构造函数，必须提供有效的套接字
-    
-    /**
-     * @brief 构造函数
-     * @param sockfd 要接收消息的客户端套接字文件描述符
-     */
-    Receiver(int sockfd);
-    
-    /**
-     * @brief 析构函数
-     * 自动清理资源，确保套接字正确关闭
-     */
+    Receiver() = delete;
+
+    explicit Receiver(int sockfd);
     ~Receiver();
 
     /**
-     * @brief 关闭接收器
-     * 停止接收数据并关闭套接字连接
+     * 无锁安全唤醒并停止等待，不会与 get_request() 产生死锁
      */
     void close();
 
     /**
-     * @brief 接收HTTP请求
-     * 从套接字读取数据，解析HTTP请求，支持Keep-Alive连接的多请求处理
-     * @param request 输出参数，接收解析后的HTTP请求对象
-     * @return 如果成功接收到完整请求返回true，否则返回false（如连接关闭或错误）
+     * 接收并解析一个完整 HTTP 请求（支持 EPOLLET 完整排空、TCP 分包与 Keep-Alive）
      */
     bool get_request(Request &request);
+
+    /**
+     * 获取最近一次解析失败对应的 HTTP 错误状态码
+     */
+    StatusCodes get_last_error_status() const;
 };
 
 #endif

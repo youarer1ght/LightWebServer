@@ -1,22 +1,38 @@
 #ifndef __QUEUE_HPP__
 #define __QUEUE_HPP__
 
-#include <queue>
 #include <mutex>
+#include <queue>
+#include <utility>
 
 template <typename T>
 class Queue {
 private:
     std::queue<T> queue_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 
 public:
-    Queue() {}
-    ~Queue() {}
+    Queue() = default;
+    ~Queue() = default;
 
     void push(const T &value) {
         std::lock_guard<std::mutex> lock(mutex_);
         queue_.push(value);
+    }
+
+    void push(T &&value) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_.push(std::move(value));
+    }
+
+    bool try_pop(T &out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queue_.empty()) {
+            return false;
+        }
+        out = std::move(queue_.front());
+        queue_.pop();
+        return true;
     }
 
     T pop() {
@@ -24,12 +40,12 @@ public:
         if (queue_.empty()) {
             return T();
         }
-        T value = queue_.front();
+        T value = std::move(queue_.front());
         queue_.pop();
         return value;
     }
 
-    bool empty() {
+    bool empty() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return queue_.empty();
     }

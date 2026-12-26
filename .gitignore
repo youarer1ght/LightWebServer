@@ -1,23 +1,15 @@
-# 编译产物
-server
+# Build artifacts
 *.o
-*.a
-*.so
-*.exe
-*.out
-*.app
+*.d
+server
 
-# 构建目录
-build/
-cmake-build-*/
-bin/
-obj/
+# Python / Test caches
+__pycache__/
+*.pyc
+.pytest_cache/
 
-# IDE 配置
+# Editor / IDE
 .vscode/
 .idea/
 *.swp
-*.swo
 *~
-.DS_Store
-*.code-workspace

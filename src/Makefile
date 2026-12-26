@@ -1,3 +1,4 @@
+.PHONY: all clean
 all:
 	${MAKE} -C server all
 

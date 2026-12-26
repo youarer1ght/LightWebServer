@@ -2,195 +2,192 @@
 #define __SERVER_HPP__
 
 #include "defs.hpp"
+#include "HttpParser.hpp"
 #include "Message.hpp"
-#include "Receiver.hpp"
-#include "Sender.hpp"
-#include "Map.hpp"
 #include "Queue.hpp"
-#include <unistd.h>
-#include <sys/socket.h>
+#include "ThreadPool.hpp"
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
 #include <unordered_map>
-#include <mutex>
-#include <condition_variable>
-#include <thread>
-
-#define get_client_addr(client_id, lock)\
-    std::string(\
-        inet_ntoa(clientinfo_list_->at((client_id), (lock))->get_addr().sin_addr)\
-    ) +\
-    ":" +\
-    std::to_string(\
-        ntohs(clientinfo_list_->at((client_id), (lock))->get_addr().sin_port)\
-    )
+#include <vector>
 
 /**
- * 文件类型枚举
- * 表示服务器支持的不同MIME类型
+ * RAII 文件描述符封装（移动语义、唯一所有权，杜绝 fd 泄漏与 Double-Close）
+ */
+class ScopedFd {
+private:
+    int fd_;
+
+public:
+    ScopedFd() noexcept : fd_(-1) {}
+    explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+    ~ScopedFd() { reset(); }
+
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+
+    ScopedFd(ScopedFd &&other) noexcept : fd_(other.fd_) {
+        other.fd_ = -1;
+    }
+
+    ScopedFd &operator=(ScopedFd &&other) noexcept {
+        if (this != &other) {
+            reset();
+            fd_ = other.fd_;
+            other.fd_ = -1;
+        }
+        return *this;
+    }
+
+    int get() const noexcept { return fd_; }
+    bool valid() const noexcept { return fd_ >= 0; }
+
+    int release() noexcept {
+        int tmp = fd_;
+        fd_ = -1;
+        return tmp;
+    }
+
+    void reset(int new_fd = -1) noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+        fd_ = new_fd;
+    }
+};
+
+/**
+ * 文件类型枚举（MIME 映射）
  */
 enum class FileTypes {
-    HTML,   ///< HTML网页文件
-    JPG,    ///< JPEG图像文件
-    TXT     ///< 纯文本文件
+    HTML,
+    JPG,
+    TXT
 };
 
 /**
- * 文件配置结构体
- * 定义路由到实际文件的映射关系
+ * 路由配置结构体
  */
 struct File {
-    FileTypes type;         ///< 文件类型
-    std::string path;       ///< 文件系统路径
-    bool is_post = false;   ///< 是否为POST端点
+    FileTypes type;
+    std::string path;
+    bool is_post = false;
 };
 
-/**
- * 获取文件类型的MIME字符串
- * @param type 文件类型枚举值
- * @return 对应的MIME类型字符串
- */
 std::string get_file_type(FileTypes type);
 
 /**
- * 客户端连接信息类
- * 管理单个客户端连接的上下文信息
- */
-class ClientInfo {
-private:
-    int sockfd_;                        ///< 客户端套接字描述符
-    sockaddr_in addr_;                  ///< 客户端地址信息
-    uint8_t client_id_;                 ///< 客户端唯一标识符
-    std::unique_ptr<Sender> sender_;    ///< 数据发送器
-    std::unique_ptr<Receiver> receiver_;///< 数据接收器
-
-public:
-    /**
-     * 构造函数
-     * @param addr 客户端网络地址
-     * @param sockfd 客户端套接字描述符
-     * @param id 客户端ID
-     * @param sender 发送器指针
-     * @param receiver 接收器指针
-     */
-    ClientInfo(
-        sockaddr_in addr,
-        int sockfd,
-        uint8_t id,
-        Sender *sender,
-        Receiver *receiver
-    );
-    
-    /**
-     * 析构函数
-     * 自动关闭客户端连接
-     */
-    ~ClientInfo();
-
-    /**
-     * 获取客户端地址信息
-     * @return sockaddr_in结构体
-     */
-    sockaddr_in get_addr();
-    
-    /**
-     * 获取发送器指针
-     * @return 指向Sender对象的原始指针
-     */
-    Sender *get_sender();
-    
-    /**
-     * 获取接收器指针
-     * @return 指向Receiver对象的原始指针
-     */
-    Receiver *get_receiver();
-};
-
-/**
- * HTTP服务器类
- * 实现多线程HTTP服务器核心功能
+ * 高性能单 Reactor + 固定线程池 HTTP/1.1 服务器
+ *
+ * 架构特性：
+ * 1. 单主线程 epoll (EPOLLET) 监听 listen_fd、wakeup_fd(eventfd) 及所有客户端连接，
+ *    彻底突破 uint8_t 255 连接上限并消除每连接一线程一 epoll 的开销；
+ * 2. 所有 Connection 对象仅由 Reactor 主线程独占管理，实现零锁连接表与零 Double-Close；
+ * 3. 解析完成的 Request 投递至固定大小 ThreadPool 处理路由/鉴权/打开静态文件，
+ *    完成后通过 completed_queue_ + eventfd 唤醒 Reactor 异步发送；
+ * 4. 静态文件采用 sendfile() 零拷贝发送 + EPOLLOUT 非阻塞写驱动，避免大文件内存峰值与忙等；
+ * 5. 原生支持 HTTP/1.1 Keep-Alive、Pipelining、空闲超时与 Slowloris 防护、优雅即时停机。
  */
 class Server {
 private:
-    int sockfd_;                                        // 服务器监听套接字
-    std::string server_name_;                           // 服务器名称
-    sockaddr_in server_addr_;                           // 服务器绑定地址
-    std::atomic_bool running_;                          // 服务器运行状态标志
-    const std::unordered_map<std::string, File> route_; // URL路由配置表
-    
-    /// 线程安全的客户端信息映射表
-    std::unique_ptr<Map<uint8_t, std::unique_ptr<ClientInfo> > > clientinfo_list_;
-    
-    /// 线程安全的客户端接收线程映射表
-    std::unique_ptr<Map<uint8_t, std::unique_ptr<std::thread> > > client_recv_list_;
-    
-    /// 线程安全的输出消息队列
-    std::unique_ptr<Queue<std::string> > output_queue_;
+    struct Connection {
+        uint64_t id = 0;
+        ScopedFd sockfd;
+        std::string peer_addr;
+        HttpParser parser;
 
-    /**
-     * 等待客户端连接
-     * 阻塞等待并接受新的客户端连接请求
-     * @throws std::runtime_error 接受连接失败时抛出异常
-     */
-    void wait_for_client();
+        std::string write_buf;
+        size_t write_offset = 0;
+        ScopedFd file_fd;
+        off_t file_offset = 0;
+        size_t file_remaining = 0;
 
-    /**
-     * 处理客户端通信
-     * 接收并处理来自指定客户端的HTTP请求
-     * @param client_id 客户端唯一标识符
-     * @throws std::runtime_error 无效客户端ID或通信错误
-     */
-    void receive_from_client(uint8_t client_id);
+        bool in_flight = false;
+        bool close_after_send = false;
+        bool peer_half_closed = false;
+        uint32_t current_events = 0;
+        std::chrono::steady_clock::time_point last_active;
 
-    /**
-     * 等待所有客户端线程结束
-     * 确保所有客户端处理线程正确回收资源
-     */
-    void join_threads();
+        bool has_pending_write() const noexcept {
+            return write_offset < write_buf.size() || file_remaining > 0;
+        }
+    };
+
+    struct WorkResult {
+        int fd = -1;
+        uint64_t conn_id = 0;
+        std::string serialized_data;
+        ScopedFd file_fd;
+        size_t file_size = 0;
+        bool close_after_send = false;
+        std::string response_log;
+    };
+
+    ScopedFd listen_fd_;
+    ScopedFd epoll_fd_;
+    ScopedFd wakeup_fd_;
+
+    std::string server_name_;
+    sockaddr_in server_addr_;
+    std::atomic<bool> running_;
+    const std::unordered_map<std::string, File> route_;
+
+    std::string auth_username_;
+    std::string auth_password_;
+    int idle_timeout_sec_;
+    uint64_t next_conn_id_;
+
+    // 仅由 Reactor 线程访问的连接表（无锁、无 ABA、唯一所有权）
+    std::unordered_map<int, std::unique_ptr<Connection>> connections_;
+    std::vector<char> read_buf_;
+
+    // 工作线程池与异步回传队列
+    std::unique_ptr<ThreadPool> thread_pool_;
+    std::unique_ptr<Queue<WorkResult>> completed_queue_;
+    std::unique_ptr<Queue<std::string>> output_queue_;
+
+    void notify_reactor();
+    void drain_wakeup_fd();
+    void accept_connections();
+    void handle_completed_work();
+    bool handle_read(Connection &conn);
+    bool try_parse_and_dispatch(Connection &conn);
+    bool handle_write(Connection &conn);
+    bool update_epoll_events(Connection &conn, uint32_t events);
+    void close_connection(int fd);
+    void sweep_idle_connections();
+
+    WorkResult process_request(int fd, uint64_t conn_id, const std::string &peer_addr, const Request &request);
+    static Response make_error_response(
+        StatusCodes code,
+        const std::string &version,
+        bool keep_alive,
+        const std::string &allow_header = ""
+    );
 
 public:
-    /**
-     * 服务器构造函数
-     * 初始化服务器配置并绑定到指定地址
-     * @param name 服务器名称（用于日志）
-     * @param addr 服务器绑定的IP地址
-     * @param port 服务器监听端口
-     * @param route URL路由配置映射
-     * @throws std::runtime_error 套接字创建、绑定或监听失败
-     */
     Server(
         std::string name,
         in_addr_t addr,
         int port,
-        std::unordered_map<std::string, File> route
+        std::unordered_map<std::string, File> route,
+        size_t worker_threads = 0
     );
-    
-    /**
-     * 服务器析构函数
-     * 清理所有资源并等待线程结束
-     */
+
     ~Server();
 
-    /**
-     * 启动服务器主循环
-     * 持续接受客户端连接并创建处理线程
-     * 循环运行直至running_标志被设置为false
-     */
+    Server(const Server &) = delete;
+    Server &operator=(const Server &) = delete;
+
     void run();
-
-    /**
-     * 停止服务器运行
-     * 设置停止标志并关闭所有客户端连接
-     * 线程安全的停止操作
-     */
     void stop();
-
-    /**
-     * 输出消息队列内容
-     * 清空并打印所有排队等待输出的消息
-     * @return true 如果输出队列非空并成功打印
-     * @return false 如果输出队列为空
-     */
     bool output_message();
 };
 

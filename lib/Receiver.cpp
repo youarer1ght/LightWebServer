@@ -1,232 +1,200 @@
 #include "Receiver.hpp"
-#include <sys/socket.h>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <fcntl.h>
+#include <iostream>
+#include <stdexcept>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
-#include <sstream>
-#include <cstring>  
-#include <iostream> 
 
-Receiver::Receiver(int sockfd) : sockfd_(sockfd), running_(true), epoll_fd_(-1) {
-    // 使用预定义的缓冲区大小
+Receiver::Receiver(int sockfd)
+    : sockfd_(sockfd),
+      running_(true),
+      epoll_fd_(-1),
+      wakeup_fd_(-1),
+      last_error_status_(StatusCodes::OK) {
+    if (sockfd_ < 0) {
+        throw std::invalid_argument("Receiver: invalid sockfd");
+    }
+
     buffer_.resize(MAX_BUFFER_SIZE);
 
-    // 创建 epoll 实例
-    epoll_fd_ = epoll_create(MAX_EPOLL_EVENTS);
+    epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ == -1) {
-        std::cerr << "[ERROR] Receiver: Failed to create epoll instance: " << strerror(errno) << std::endl;
-        throw std::runtime_error("Failed to create epoll instance");
+        throw std::runtime_error(std::string("Failed to create epoll instance: ") + strerror(errno));
     }
-    
-    // 设置为非阻塞模式以提高性能
+
+    wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeup_fd_ == -1) {
+        ::close(epoll_fd_);
+        epoll_fd_ = -1;
+        throw std::runtime_error(std::string("Failed to create wakeup eventfd: ") + strerror(errno));
+    }
+
     int flags = fcntl(sockfd_, F_GETFL, 0);
     if (flags != -1) {
         fcntl(sockfd_, F_SETFL, flags | O_NONBLOCK);
     }
 
-    // 添加套接字 epoll，使用边缘触发模式
     struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | EPOLLET;  // 监听读事件 + 边缘触发
-    ev.data.fd = sockfd_;           // 关联套接字
-
+    std::memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+    ev.data.fd = sockfd_;
     if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, sockfd_, &ev) == -1) {
-        std::cerr << "[ERROR] Receiver: Failed to add socket to epoll:" << strerror(errno) << std::endl;
+        ::close(wakeup_fd_);
         ::close(epoll_fd_);
-        throw std::runtime_error("Failed to add socket to epoll");
+        wakeup_fd_ = -1;
+        epoll_fd_ = -1;
+        throw std::runtime_error(std::string("Failed to add socket to epoll: ") + strerror(errno));
     }
 
-    // 调试信息
-    std::cout << "[DEBUG] Receiver created with epoll_fd = " << epoll_fd_ << ", sockfd = " << sockfd_ << std::endl;
+    struct epoll_event wake_ev;
+    std::memset(&wake_ev, 0, sizeof(wake_ev));
+    wake_ev.events = EPOLLIN;
+    wake_ev.data.fd = wakeup_fd_;
+    if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wakeup_fd_, &wake_ev) == -1) {
+        ::close(wakeup_fd_);
+        ::close(epoll_fd_);
+        wakeup_fd_ = -1;
+        epoll_fd_ = -1;
+        throw std::runtime_error(std::string("Failed to add wakeup_fd to epoll: ") + strerror(errno));
+    }
 }
 
 Receiver::~Receiver() {
-    // 析构时确保关闭
-    if (running_) {
-        close();
-    }
-
+    close();
+    std::lock_guard<std::mutex> lock(mutex_);
     if (epoll_fd_ != -1) {
+        if (sockfd_ != -1) {
+            epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, sockfd_, nullptr);
+        }
         ::close(epoll_fd_);
         epoll_fd_ = -1;
     }
+    if (wakeup_fd_ != -1) {
+        ::close(wakeup_fd_);
+        wakeup_fd_ = -1;
+    }
+    // 注意：sockfd_ 不在此处 ::close()，由上层唯一持有者负责关闭，杜绝 Double-Close
 }
 
 void Receiver::close() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    running_ = false;
-
-    if (epoll_fd_ != -1 && sockfd_ != -1) {
-        struct epoll_event ev;
-        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, sockfd_, &ev);
+    // 关键修复：先原子置 running_ = false 并通过 eventfd 唤醒 epoll_wait，
+    // 不抢占 mutex_，彻底消除与 get_request() 之间的死锁。
+    running_.store(false, std::memory_order_release);
+    if (wakeup_fd_ != -1) {
+        uint64_t one = 1;
+        ssize_t ret = ::write(wakeup_fd_, &one, sizeof(one));
+        (void)ret;
     }
+}
 
-    if (sockfd_ != -1) {
-        ::close(sockfd_);
-        sockfd_ = -1;
-    }
+StatusCodes Receiver::get_last_error_status() const {
+    return last_error_status_;
 }
 
 bool Receiver::get_request(Request &request) {
     std::unique_lock<std::mutex> lock(mutex_);
-    
-    if (!running_ || sockfd_ < 0 || epoll_fd_ < 0) {
+    last_error_status_ = StatusCodes::OK;
+
+    if (!running_.load(std::memory_order_acquire) || sockfd_ < 0 || epoll_fd_ < 0) {
         return false;
     }
-    
-    MethodTypes method_type = MethodTypes::UNKNOWN;
-    std::string url, version, body;
-    std::unordered_map<std::string, std::string> headers;
-    int content_length = 0;
-    bool request_complete = false;
-    
-    // 准备epoll事件数组
-    struct epoll_event events[MAX_EPOLL_EVENTS];
-    
-    while (!request_complete && running_) {
-        // 等待数据可读
-        int num_events = epoll_wait(epoll_fd_, events, MAX_EPOLL_EVENTS, TIMEOUT);
-        
+
+    // 先检查缓冲区中是否已有上一轮留下的完整请求（Keep-Alive / Pipelining）
+    if (parser_.has_buffered_data()) {
+        HttpParser::Result r = parser_.parse(request);
+        if (r == HttpParser::Result::COMPLETE) {
+            return true;
+        }
+        if (r == HttpParser::Result::ERROR) {
+            last_error_status_ = parser_.get_error_status();
+            return false;
+        }
+    }
+
+    struct epoll_event events[8];
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(IDLE_TIMEOUT_SEC);
+
+    while (running_.load(std::memory_order_acquire)) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            last_error_status_ = StatusCodes::REQUEST_TIMEOUT;
+            return false;
+        }
+
+        int remaining_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()
+        );
+        int wait_ms = std::min(remaining_ms, TIMEOUT);
+        if (wait_ms <= 0) {
+            wait_ms = 1;
+        }
+
+        int num_events = epoll_wait(epoll_fd_, events, 8, wait_ms);
         if (num_events == -1) {
             if (errno == EINTR) {
-                continue; // 被信号中断，继续等待
+                continue;
             }
-            std::cerr << "[ERROR] epoll_wait failed: " << strerror(errno) << std::endl;
-            break;
+            return false;
         }
-        
         if (num_events == 0) {
-            // 超时，检查是否有完整请求
             continue;
         }
-        
-        // 接收数据
-        ssize_t bytes_received = recv(sockfd_, buffer_.data(), buffer_.size(), 0);
-        
-        if (bytes_received == -1) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                continue; // 非阻塞模式下无数据可读
+
+        bool sock_ready = false;
+        for (int i = 0; i < num_events; ++i) {
+            if (events[i].data.fd == wakeup_fd_) {
+                uint64_t val = 0;
+                ssize_t ret = ::read(wakeup_fd_, &val, sizeof(val));
+                (void)ret;
+                if (!running_.load(std::memory_order_acquire)) {
+                    return false;
+                }
+            } else if (events[i].data.fd == sockfd_) {
+                sock_ready = true;
             }
-            std::cerr << "[ERROR] recv failed: " << strerror(errno) << std::endl;
-            break;
         }
-        
-        if (bytes_received == 0) {
-            // 客户端关闭连接
-            // std::cout << "[DEBUG] Connection closed by peer, sockfd = " << sockfd_ << std::endl;
-            break;
+
+        if (!sock_ready) {
+            continue;
         }
-        
-        // 追加数据到剩余缓冲区
-        remaining_.append(reinterpret_cast<char*>(buffer_.data()), bytes_received);
-        
-        // 解析HTTP请求
-        while (!request_complete) {
-            // 检查是否有完整的HTTP头部
-            size_t header_end = remaining_.find("\r\n\r\n");
-            if (header_end == std::string::npos) {
-                break; // 头部不完整，继续接收
-            }
-            
-            // 提取并解析头部
-            std::string headers_str = remaining_.substr(0, header_end);
-            remaining_ = remaining_.substr(header_end + 4); // 跳过\r\n\r\n
-            
-            // 解析请求行
-            std::istringstream header_stream(headers_str);
-            std::string request_line;
-            if (!std::getline(header_stream, request_line)) {
+
+        // EPOLLET 必须循环排空内核读缓冲区直至 EAGAIN/EWOULDBLOCK
+        bool peer_closed = false;
+        while (running_.load(std::memory_order_acquire)) {
+            ssize_t n = ::recv(sockfd_, buffer_.data(), buffer_.size(), 0);
+            if (n > 0) {
+                parser_.feed(reinterpret_cast<const char *>(buffer_.data()), static_cast<size_t>(n));
+                deadline = std::chrono::steady_clock::now() + std::chrono::seconds(IDLE_TIMEOUT_SEC);
+                HttpParser::Result r = parser_.parse(request);
+                if (r == HttpParser::Result::COMPLETE) {
+                    return true;
+                }
+                if (r == HttpParser::Result::ERROR) {
+                    last_error_status_ = parser_.get_error_status();
+                    return false;
+                }
+            } else if (n == 0) {
+                peer_closed = true;
                 break;
-            }
-            
-            // 移除可能的回车符
-            if (!request_line.empty() && request_line.back() == '\r') {
-                request_line.pop_back();
-            }
-            
-            // 解析方法、URL和版本
-            std::istringstream line_stream(request_line);
-            std::string method_str;
-            if (!(line_stream >> method_str >> url >> version)) {
-                break;
-            }
-            
-            // 确定HTTP方法类型
-            if (method_str == "GET") {
-                method_type = MethodTypes::GET;
-            } else if (method_str == "POST") {
-                method_type = MethodTypes::POST;
             } else {
-                method_type = MethodTypes::UNKNOWN;
-            }
-            
-            // 解析头部字段
-            std::string header_line;
-            while (std::getline(header_stream, header_line)) {
-                if (header_line.empty() || header_line == "\r") {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
                 }
-                
-                // 移除回车符
-                if (!header_line.empty() && header_line.back() == '\r') {
-                    header_line.pop_back();
-                }
-                
-                // 解析键值对
-                size_t colon_pos = header_line.find(':');
-                if (colon_pos != std::string::npos) {
-                    std::string key = header_line.substr(0, colon_pos);
-                    std::string value = header_line.substr(colon_pos + 1);
-                    
-                    // 去除空格
-                    key.erase(0, key.find_first_not_of(" \t"));
-                    key.erase(key.find_last_not_of(" \t") + 1);
-                    value.erase(0, value.find_first_not_of(" \t"));
-                    value.erase(value.find_last_not_of(" \t") + 1);
-                    
-                    headers[key] = value;
-                }
-            }
-            
-            // 对于POST请求，获取Content-Length
-            if (method_type == MethodTypes::POST) {
-                auto it = headers.find("Content-Length");
-                if (it != headers.end()) {
-                    try {
-                        content_length = std::stoi(it->second);
-                    } catch (const std::exception& e) {
-                        content_length = 0;
-                    }
-                }
-            }
-            
-            // 检查请求是否完整
-            if (method_type == MethodTypes::GET) {
-                // GET请求只有头部，没有正文
-                body = "";
-                request_complete = true;
-            } else if (method_type == MethodTypes::POST) {
-                // POST请求需要检查正文是否完整
-                if (remaining_.length() >= content_length) {
-                    body = remaining_.substr(0, content_length);
-                    remaining_ = remaining_.substr(content_length);
-                    request_complete = true;
-                } else {
-                    // 正文不完整，继续接收
-                    break;
-                }
-            } else {
-                // 未知方法类型，当作GET处理
-                body = "";
-                request_complete = true;
+                return false;
             }
         }
+
+        if (peer_closed) {
+            return false;
+        }
     }
-    
-    if (!request_complete) {
-        return false;
-    }
-    
-    // 创建请求对象
-    request = Request(method_type, url, version, body, headers);
-    return true;
+
+    return false;
 }

@@ -1,0 +1,20 @@
+name: Build and Integration Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build with strict warnings
+        run: make clean && make
+
+      - name: Run integration test suite
+        run: make test

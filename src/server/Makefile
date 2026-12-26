@@ -1,11 +1,19 @@
 SRC=$(sort $(wildcard *.cpp))
 OBJ=$(patsubst %.cpp,%.o,$(SRC))
+DEP=$(patsubst %.cpp,%.d,$(SRC))
+LIB_OBJ=$(sort $(wildcard ../../lib/*.o))
+TARGET=../../server
 
-all: $(OBJ)
-	${LD} ../../lib/*.o $(OBJ) -o ../../server
+.PHONY: all clean
+all: $(TARGET)
+
+$(TARGET): $(OBJ) $(LIB_OBJ)
+	${LD} $(LIB_OBJ) $(OBJ) ${LDFLAGS} -o $@
 
 %.o: %.cpp
-	${CC}  ${CFLAG} -c $<
+	${CC} ${CFLAG} -c $< -o $@
+
+-include $(DEP)
 
 clean:
-	$(shell rm *.o 2>/dev/null)
+	rm -f *.o *.d

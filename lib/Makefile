@@ -1,10 +1,14 @@
 SRC=$(sort $(wildcard *.cpp))
 OBJ=$(patsubst %.cpp,%.o,$(SRC))
+DEP=$(patsubst %.cpp,%.d,$(SRC))
 
+.PHONY: all clean
 all: $(OBJ)
 
 %.o: %.cpp
-	${CC} ${CFLAG} -c $<
+	${CC} ${CFLAG} -c $< -o $@
+
+-include $(DEP)
 
 clean:
-	$(shell rm *.o 2>/dev/null)
+	rm -f *.o *.d

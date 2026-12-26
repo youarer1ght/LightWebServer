@@ -4,4 +4,4 @@
 | |/ |/ / /  __/ / /_/ / ___/ / /  __/ / /     | |/ / /  __/ / /
 |__/|__/  \___/ /_.___/ /____/  \___/ /_/      |___/  \___/ /_/
 
-> This is Lab8 Content of YinShuwei(3230106025).
+> Welcome to LightWebServer v2.0 (Reactor + ThreadPool + sendfile).
